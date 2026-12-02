@@ -1,0 +1,1322 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="theme-color" content="#04050f">
+<title>NEON SPARK</title>
+<style>
+  *{margin:0;padding:0;box-sizing:border-box;-webkit-tap-highlight-color:transparent;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
+  html,body{width:100%;height:100%;overflow:hidden;background:#02030a;touch-action:none;overscroll-behavior:none}
+  body{font-family:"Trebuchet MS",Verdana,sans-serif}
+  /* #stage занимает весь экран и учитывает safe-area (чёлка, жесты iOS) + отступы Telegram (--tg-*) */
+  #stage{
+    position:fixed;inset:0;display:flex;align-items:center;justify-content:center;touch-action:none;
+    padding:
+      calc(env(safe-area-inset-top,0px) + var(--tg-top,0px))
+      calc(env(safe-area-inset-right,0px) + var(--tg-right,0px))
+      calc(env(safe-area-inset-bottom,0px) + var(--tg-bottom,0px))
+      calc(env(safe-area-inset-left,0px) + var(--tg-left,0px));
+  }
+  #wrap{position:relative;line-height:0;touch-action:none;cursor:pointer}
+  canvas{display:block;touch-action:none;box-shadow:0 0 40px rgba(0,180,255,.18), 0 0 0 1px rgba(120,200,255,.12)}
+  #snd{position:absolute;top:10px;right:10px;width:38px;height:38px;border-radius:50%;
+    border:1.5px solid rgba(255,255,255,.35);background:rgba(10,14,30,.55);color:#fff;font-size:17px;line-height:36px;
+    text-align:center;cursor:pointer;z-index:5;padding:0;opacity:.75;transition:opacity .2s}
+  #snd:hover{opacity:1}
+</style>
+</head>
+<body>
+<div id="stage">
+  <div id="wrap">
+    <canvas id="c"></canvas>
+    <button id="snd" aria-label="Sound">🔊</button>
+  </div>
+</div>
+
+<script>
+/* =====================================================================
+ *  NEON SPARK — одна игра, четыре окружения (web / Яндекс Игры / VK Игры / Telegram)
+ *
+ *  Структура файла:
+ *   1) PLATFORM_CONFIG  — ВСЕ настройки платформ (меняйте здесь)
+ *   2) Утилиты
+ *   3) PlatformAdapter + WebAdapter / YandexAdapter / VKAdapter / TelegramAdapter
+ *   4) Игра (ядро) — работает только через интерфейс адаптера
+ *   5) Boot — определение платформы, init, запуск
+ *
+ *  Источники API (официальная документация):
+ *   - Яндекс Игры SDK:  https://yandex.ru/dev/games/doc/ru/sdk/sdk-about  (+ sdk-adv, sdk-player, sdk-game-events, sdk-environment)
+ *   - VK Bridge:        https://dev.vk.com/ru/bridge/getting-started  (+ VKWebAppShowNativeAds, VKWebAppStorageSet, VKWebAppTapticImpactOccurred, VKWebAppViewHide)
+ *   - Telegram Mini Apps: https://core.telegram.org/bots/webapps
+ * ===================================================================== */
+
+/* ---------------------------------------------------------------------
+ * 1) КОНФИГУРАЦИЯ ПЛАТФОРМ
+ * ------------------------------------------------------------------- */
+const PLATFORM_CONFIG = {
+  // null = автоопределение. Можно принудительно: 'web' | 'yandex' | 'vk' | 'telegram'
+  // или через URL: ?platform=vk  (удобно для отладки)
+  forcePlatform: null,
+
+  // Максимум ожидания инициализации SDK. По истечении игра стартует в режиме WebAdapter (без рекламы).
+  initTimeoutMs: 7000,
+
+  // Логи адаптеров в консоль. Также включается через ?debug=1
+  debug: false,
+
+  // Тестовая «реклама» в WebAdapter (оверлей на 2 с) для проверки паузы. Также ?mockads=1
+  mockAds: false,
+
+  yandex: {
+    // Рекомендуемый вариант при загрузке архива в Консоль разработчика — ОТНОСИТЕЛЬНЫЙ путь.
+    // Для собственного домена замените на абсолютный: 'https://sdk.games.net/sdk.js'
+    // (В архив для Черновика абсолютный путь НЕ ставьте — будет ошибка SERVICE_STORAGE_URL_DETECTED).
+    sdkSrc: '/sdk.js',
+    // TODO: имя лидерборда из Консоли разработчика (если создадите). Пока null => submitLeaderboard = no-op.
+    leaderboardName: null
+  },
+
+  vk: {
+    // Официальный способ без сборщика (по документации VK Bridge). unpkg может быть недоступен в некоторых регионах —
+    // для продакшена VK рекомендует подключать через npm/сборку или положить browser.min.js рядом и указать локальный путь,
+    // например './vk-bridge.min.js'.
+    sdkSrc: 'https://unpkg.com/@vkontakte/vk-bridge/dist/browser.min.js'
+    // TODO: таблица результатов (VKWebAppShowLeaderBoardBox) — нужна настройка в кабинете VK; здесь не реализована.
+  },
+
+  telegram: {
+    sdkSrc: 'https://telegram.org/js/telegram-web-app.js',
+    headerColor: '#04061a',      // цвет шапки Telegram (Bot API 6.9+)
+    backgroundColor: '#02030a',  // цвет фона Mini App
+    requestFullscreen: false     // true => requestFullscreen() (Bot API 8.0+). По умолчанию выключено.
+    // Платежи / Stars / реклама Telegram здесь НЕ реализованы (нет официального рекламного API в WebApp).
+  },
+
+  ads: {
+    // Межстраничная реклама: показываем только по тапу пользователя на «повторить» после Game Over.
+    interstitialEveryNGameOvers: 3,     // не чаще чем раз в N поражений
+    interstitialMinIntervalMs: 60000,   // и не чаще чем раз в 60 c (VK просит >= 30 c)
+    noAdsFirstMs: 45000,                // не показывать в первые 45 c сессии (нет рекламы «на запуске»)
+    rewardedRevive: true                // кнопка «Продолжить за рекламу» (1 раз за забег)
+  },
+
+  storageKeys: { best: 'neonSparkBest', muted: 'neonSparkMuted' },
+  remoteScoreKey: 'bestScore',          // ключ в платформенном хранилище
+  maxScore: 999999                      // верхняя граница при чтении рекорда (санитизация)
+};
+
+/* ---------------------------------------------------------------------
+ * 2) УТИЛИТЫ
+ * ------------------------------------------------------------------- */
+const URL_PARAMS = new URLSearchParams(location.search);
+const DEBUG = PLATFORM_CONFIG.debug || URL_PARAMS.get('debug') === '1';
+const MOCK_ADS = PLATFORM_CONFIG.mockAds || URL_PARAMS.get('mockads') === '1';
+const dbg = (...a) => { if (DEBUG) console.debug('[platform]', ...a); };
+const safe = (fn, fallback) => { try { return fn(); } catch (e) { dbg('safe() caught', e); return fallback; } };
+
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch (e) { return null; } },
+  set(k, v) { try { localStorage.setItem(k, v); } catch (e) { /* storage недоступен */ } }
+};
+
+/** Рекорд с клиента/платформы никогда не доверяем слепо: только целое число в разумных пределах. */
+function sanitizeScore(v) {
+  const n = Number(v);
+  if (!Number.isFinite(n) || n < 0) return null;
+  return Math.min(Math.floor(n), PLATFORM_CONFIG.maxScore);
+}
+
+function withTimeout(promise, ms, label = 'operation') {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(() => reject(new Error(label + ' timeout')), ms);
+    Promise.resolve(promise).then(v => { clearTimeout(t); resolve(v); }, e => { clearTimeout(t); reject(e); });
+  });
+}
+
+function loadScript(src, timeoutMs = 6000) {
+  return new Promise((resolve, reject) => {
+    const s = document.createElement('script');
+    s.src = src; s.async = true;
+    const t = setTimeout(() => { s.remove(); reject(new Error('SDK load timeout: ' + src)); }, timeoutMs);
+    s.onload = () => { clearTimeout(t); resolve(); };
+    s.onerror = () => { clearTimeout(t); s.remove(); reject(new Error('SDK load failed: ' + src)); };
+    document.head.appendChild(s);
+  });
+}
+
+/* ---------------------------------------------------------------------
+ * 3) PLATFORM ADAPTERS
+ * ------------------------------------------------------------------- */
+
+/**
+ * Базовый интерфейс. Все методы безопасны по умолчанию (no-op), поэтому он же служит основой WebAdapter.
+ * Ядро игры вызывает только эти методы и никогда не обращается к SDK напрямую.
+ */
+class PlatformAdapter {
+  constructor(name) {
+    this.name = name;
+    // Хуки, которые ядро подставляет перед init(): платформа сообщает о сворачивании/возврате и изменении вьюпорта.
+    this.handlers = { onPause() {}, onResume() {}, onViewportChange() {} };
+  }
+  setHandlers(h) { Object.assign(this.handlers, h); }
+
+  async init() {}                                // подключить SDK и инициализироваться (бросает ошибку, если SDK недоступен)
+  ready() {}                                     // «игра готова» (Telegram: WebApp.ready())
+  loadingFinished() {}                           // отдельный сигнал загрузки (Яндекс: LoadingAPI.ready())
+  gameplayStart() {}                             // начало/возобновление геймплея (Яндекс: GameplayAPI.start())
+  gameplayStop() {}                              // остановка геймплея (Яндекс: GameplayAPI.stop())
+
+  getPlayerName() { return null; }               // только для локального показа, никуда не отправляем
+  getLanguage() { return (navigator.language || 'ru').slice(0, 2); }
+  /** true, если платформа дала персональные данные игрока (профиль). Рекламные настройки не раскрываются. */
+  isPersonalized() { return false; }
+
+  // --- Рекорд: сначала платформа, затем localStorage как фолбэк/резерв ---
+  async _loadRemoteHighScore() { return null; }
+  async _saveRemoteHighScore(/* score */) {}
+  async loadHighScore() {
+    const local = sanitizeScore(store.get(PLATFORM_CONFIG.storageKeys.best)) || 0;
+    let remote = null;
+    try { remote = sanitizeScore(await this._loadRemoteHighScore()); } catch (e) { dbg('loadRemote failed', e); }
+    // Если облако ответило — оно основной источник, но не теряем локальный прогресс (если облако пустое).
+    return remote !== null ? Math.max(remote, local) : local;
+  }
+  async saveHighScore(score) {
+    const s = sanitizeScore(score);
+    if (s === null) return;
+    store.set(PLATFORM_CONFIG.storageKeys.best, String(s));      // локальный фолбэк всегда
+    try { await this._saveRemoteHighScore(s); } catch (e) { dbg('saveRemote failed', e); }
+  }
+  async submitLeaderboard(/* score */) {}        // no-op, если таблицы лидеров нет / не настроена
+  async setCloudStorage(/* key, value */) { return false; } // только Telegram CloudStorage
+
+  hasInterstitial() { return false; }
+  canShowRewarded() { return false; }
+  /** @returns {Promise<'shown'|'skipped'|'unavailable'>} */
+  async showInterstitial(/* placement */) { return 'unavailable'; }
+  /** @returns {Promise<boolean>} true = награду выдать */
+  async showRewarded(/* placement */) { return false; }
+
+  pauseIfNeeded() {}                             // платформенные действия при паузе
+  resumeIfNeeded() {}                            // платформенные действия при возобновлении
+  haptic(/* 'light'|'medium'|'heavy'|'error'|'success' */) {}
+  trackEvent(name, params) { dbg('event', name, params); } // без персональных данных!
+  destroy() {}
+}
+
+/* ---------- A. WebAdapter: обычный сайт / локальный запуск ---------- */
+class WebAdapter extends PlatformAdapter {
+  constructor() { super('web'); }
+  hasInterstitial() { return MOCK_ADS; }
+  canShowRewarded() { return MOCK_ADS; }
+  _mock(label, ms) {
+    return new Promise(res => {
+      const d = document.createElement('div');
+      d.style.cssText = 'position:fixed;inset:0;z-index:99;background:rgba(0,0,0,.88);color:#fff;display:flex;align-items:center;justify-content:center;font:700 22px sans-serif;text-align:center;padding:20px';
+      d.textContent = 'TEST AD: ' + label;
+      document.body.appendChild(d);
+      setTimeout(() => { d.remove(); res(); }, ms);
+    });
+  }
+  async showInterstitial(placement) {
+    if (!MOCK_ADS) return 'unavailable';
+    await this._mock('interstitial / ' + placement, 2000);
+    return 'shown';
+  }
+  async showRewarded(placement) {
+    if (!MOCK_ADS) return false;
+    await this._mock('rewarded / ' + placement, 2000);
+    return true;
+  }
+}
+
+/* ---------- B. YandexAdapter: Yandex Games SDK ---------- */
+class YandexAdapter extends PlatformAdapter {
+  constructor() { super('yandex'); this.ysdk = null; this.player = null; this._gp = false; }
+
+  async init() {
+    if (!window.YaGames) await loadScript(PLATFORM_CONFIG.yandex.sdkSrc);   // SDK должен быть подключён до YaGames.init()
+    if (!window.YaGames) throw new Error('YaGames not available');
+    this.ysdk = await window.YaGames.init();
+    // Player кэшируем: ysdk.getPlayer() ограничен (20 запросов / 5 минут).
+    try { this.player = await this.ysdk.getPlayer(); } catch (e) { dbg('getPlayer failed', e); this.player = null; }
+  }
+  // Сигнал «все ресурсы загружены, игра готова к взаимодействию» (LoadingAPI.ready)
+  loadingFinished() { safe(() => this.ysdk.features.LoadingAPI?.ready()); }
+
+  _setGameplay(on) {
+    if (on === this._gp) return;
+    this._gp = on;
+    safe(() => on ? this.ysdk.features.GameplayAPI?.start() : this.ysdk.features.GameplayAPI?.stop());
+  }
+  gameplayStart() { this._setGameplay(true); }
+  gameplayStop() { this._setGameplay(false); }
+  pauseIfNeeded() { this._setGameplay(false); }
+  // resumeIfNeeded: GameplayAPI.start() вызовет ядро (syncGameplay), когда геймплей реально продолжится.
+
+  getLanguage() { return safe(() => this.ysdk.environment.i18n.lang, super.getLanguage()); }
+  getPlayerName() {
+    // Имя доступно только авторизованным и если игрок разрешил доступ к данным профиля.
+    return safe(() => (this.player && this.player.isAuthorized() ? (this.player.getName() || null) : null), null);
+  }
+  isPersonalized() { return safe(() => !!(this.player && this.player.isAuthorized()), false); }
+
+  // Рекорд храним как численную статистику (рекомендовано SDK для часто меняющихся чисел).
+  async _loadRemoteHighScore() {
+    if (!this.player) return null;
+    const key = PLATFORM_CONFIG.remoteScoreKey;
+    const stats = await this.player.getStats([key]);
+    return stats ? stats[key] : null;
+  }
+  async _saveRemoteHighScore(score) {
+    if (!this.player) return;
+    await this.player.setStats({ [PLATFORM_CONFIG.remoteScoreKey]: score });
+  }
+  // TODO: таблица лидеров Яндекса. Методы лидербордов в этой версии не подключены (нет проверенной документации в контексте).
+  // Когда создадите лидерборд в Консоли — реализуйте здесь по доке (PLATFORM_CONFIG.yandex.leaderboardName).
+  async submitLeaderboard() { /* no-op */ }
+
+  hasInterstitial() { return !!(this.ysdk && this.ysdk.adv && this.ysdk.adv.showFullscreenAdv); }
+  canShowRewarded() { return !!(this.ysdk && this.ysdk.adv && this.ysdk.adv.showRewardedVideo); }
+
+  showInterstitial() {
+    return new Promise(resolve => {
+      if (!this.hasInterstitial()) return resolve('unavailable');
+      let done = false, opened = false;
+      const finish = v => { if (!done) { done = true; clearTimeout(guard); resolve(v); } };
+      // Если реклама так и не открылась/не ответила — не зависаем.
+      const guard = setTimeout(() => { if (!opened) finish('unavailable'); }, 8000);
+      try {
+        this.ysdk.adv.showFullscreenAdv({
+          callbacks: {
+            onOpen: () => { opened = true; },
+            onClose: wasShown => finish(wasShown ? 'shown' : 'skipped'),   // вызывается и при ошибке/слишком частом вызове
+            onError: () => finish('unavailable')
+          }
+        });
+      } catch (e) { finish('unavailable'); }
+    });
+  }
+
+  showRewarded() {
+    return new Promise(resolve => {
+      if (!this.canShowRewarded()) return resolve(false);
+      let done = false, opened = false, rewarded = false;
+      const finish = v => { if (!done) { done = true; clearTimeout(guard); resolve(v); } };
+      const guard = setTimeout(() => { if (!opened) finish(false); }, 8000);
+      try {
+        this.ysdk.adv.showRewardedVideo({
+          callbacks: {
+            onOpen: () => { opened = true; },
+            onRewarded: () => { rewarded = true; },     // просмотр засчитан
+            onClose: () => finish(rewarded),            // награда только если onRewarded был вызван
+            onError: () => finish(false)
+          }
+        });
+      } catch (e) { finish(false); }
+    });
+  }
+
+  // TODO: аналитика Яндекса идёт через Яндекс Метрику (подключается отдельно по доке). Пока no-op (+ debug-лог).
+}
+
+/* ---------- C. VKAdapter: VK Bridge ---------- */
+class VKAdapter extends PlatformAdapter {
+  constructor() {
+    super('vk');
+    this.bridge = null; this.userInfo = null; this.lang = null;
+    this._rewardOk = false; this._sub = null; this._lastHaptic = 0; this._recheck = null;
+  }
+  async init() {
+    if (!window.vkBridge) await loadScript(PLATFORM_CONFIG.vk.sdkSrc);
+    this.bridge = window.vkBridge;                    // при подключении через <script> объект называется vkBridge
+    if (!this.bridge) throw new Error('vkBridge not available');
+    await this.bridge.send('VKWebAppInit', {});       // обязательно, в течение 30 c после запуска
+
+    // Сворачивание/возврат (Android/iOS): в фоне VK Bridge не обрабатывает вызовы, поэтому ставим паузу.
+    this._sub = e => {
+      const t = e && e.detail && e.detail.type;
+      if (t === 'VKWebAppViewHide') this.handlers.onPause();
+      else if (t === 'VKWebAppViewRestore') this.handlers.onResume();
+    };
+    safe(() => this.bridge.subscribe(this._sub));
+
+    // Язык: параметр запуска vk_language (из URL), иначе через VKWebAppGetLaunchParams.
+    this.lang = URL_PARAMS.get('vk_language');
+    if (!this.lang) {
+      try { const lp = await this.bridge.send('VKWebAppGetLaunchParams'); this.lang = lp && lp.vk_language; } catch (e) { /* ok */ }
+    }
+    try { this.userInfo = await this.bridge.send('VKWebAppGetUserInfo'); } catch (e) { this.userInfo = null; }
+
+    await this._refreshAds();
+    // VK просит не показывать кнопку просмотра, если рекламных материалов нет — периодически перепроверяем.
+    this._recheck = setInterval(() => this._refreshAds(), 60000);
+  }
+  async _refreshAds() {
+    try {
+      const r = await this.bridge.send('VKWebAppCheckNativeAds', { ad_format: 'reward' });
+      this._rewardOk = !!(r && r.result);
+    } catch (e) { this._rewardOk = false; }
+  }
+  getLanguage() { return this.lang || super.getLanguage(); }
+  getPlayerName() { return safe(() => (this.userInfo && this.userInfo.first_name) || null, null); }
+  isPersonalized() { return !!this.userInfo; }
+
+  async _loadRemoteHighScore() {
+    const key = PLATFORM_CONFIG.remoteScoreKey;
+    const r = await this.bridge.send('VKWebAppStorageGet', { keys: [key] });
+    const item = r && r.keys && r.keys.find(k => k.key === key);
+    return item && item.value !== '' ? item.value : null;
+  }
+  async _saveRemoteHighScore(score) {
+    await this.bridge.send('VKWebAppStorageSet', { key: PLATFORM_CONFIG.remoteScoreKey, value: String(score) });
+  }
+
+  hasInterstitial() { return !!this.bridge; }
+  canShowRewarded() { return !!this.bridge && this._rewardOk; }
+
+  async showInterstitial() {
+    if (!this.bridge) return 'unavailable';
+    try {
+      const chk = await this.bridge.send('VKWebAppCheckNativeAds', { ad_format: 'interstitial' });
+      if (!chk || !chk.result) return 'unavailable';
+      const r = await this.bridge.send('VKWebAppShowNativeAds', { ad_format: 'interstitial' });
+      return r && r.result ? 'shown' : 'skipped';
+    } catch (e) { dbg('vk interstitial failed', e); return 'unavailable'; }
+  }
+  async showRewarded() {
+    if (!this.bridge) return false;
+    try {
+      // use_waterfall:false — чтобы вместо rewarded не показали interstitial и мы не выдали награду зря.
+      const r = await this.bridge.send('VKWebAppShowNativeAds', { ad_format: 'reward', use_waterfall: false });
+      this._refreshAds();
+      return !!(r && r.result);
+    } catch (e) { dbg('vk rewarded failed', e); this._refreshAds(); return false; }
+  }
+  haptic(type) {
+    if (!this.bridge) return;
+    const now = performance.now();
+    if (now - this._lastHaptic < 150) return;    // защита от флуда
+    this._lastHaptic = now;
+    const style = (type === 'heavy' || type === 'error') ? 'heavy' : (type === 'medium' || type === 'success') ? 'medium' : 'light';
+    this.bridge.send('VKWebAppTapticImpactOccurred', { style }).catch(() => {});
+  }
+  // TODO: аналитика через VKWebAppTrackEvent (MyTracker) требует настройки в кабинете — не подключено.
+  // TODO: таблица результатов — VKWebAppShowLeaderBoardBox (см. доку) — не подключено.
+  destroy() {
+    safe(() => this.bridge && this._sub && this.bridge.unsubscribe(this._sub));
+    clearInterval(this._recheck);
+  }
+}
+
+/* ---------- D. TelegramAdapter: Telegram Mini Apps ---------- */
+class TelegramAdapter extends PlatformAdapter {
+  constructor() { super('telegram'); this.wa = null; this._listeners = []; }
+
+  _atLeast(v) { return safe(() => this.wa.isVersionAtLeast(v), false); }
+  _on(evt, fn) { safe(() => { this.wa.onEvent(evt, fn); this._listeners.push([evt, fn]); }); }
+
+  async init() {
+    if (!(window.Telegram && window.Telegram.WebApp)) await loadScript(PLATFORM_CONFIG.telegram.sdkSrc);
+    this.wa = window.Telegram && window.Telegram.WebApp;
+    if (!this.wa) throw new Error('Telegram.WebApp not available');
+    const cfg = PLATFORM_CONFIG.telegram;
+
+    safe(() => this.wa.expand());
+    // Не даём свайпом вниз закрыть/свернуть Mini App посреди игры (Bot API 7.7+)
+    if (this._atLeast('7.7')) safe(() => this.wa.disableVerticalSwipes());
+    if (this._atLeast('6.9')) {
+      safe(() => this.wa.setHeaderColor(cfg.headerColor));
+      safe(() => this.wa.setBackgroundColor(cfg.backgroundColor));
+    }
+    if (cfg.requestFullscreen && this._atLeast('8.0')) safe(() => this.wa.requestFullscreen());
+
+    // Тема: читаем (colorScheme/themeParams). Визуальный стиль игры — всегда тёмный неон, поэтому лишь запоминаем.
+    this.colorScheme = safe(() => this.wa.colorScheme, 'dark');
+    this.themeParams = safe(() => this.wa.themeParams, {});
+    this._on('themeChanged', () => { this.colorScheme = safe(() => this.wa.colorScheme, 'dark'); this.themeParams = safe(() => this.wa.themeParams, {}); });
+
+    // Safe area + изменение вьюпорта
+    this._applySafeArea();
+    const vp = () => { this._applySafeArea(); this.handlers.onViewportChange(); };
+    this._on('viewportChanged', vp);
+    this._on('safeAreaChanged', vp);
+    this._on('contentSafeAreaChanged', vp);
+    this._on('fullscreenChanged', vp);
+
+    // Свёрнуто / активно (Bot API 8.0+)
+    this._on('deactivated', () => this.handlers.onPause());
+    this._on('activated', () => this.handlers.onResume());
+    // BackButton / MainButton намеренно не используются: игре они не нужны (один тап — одно действие).
+  }
+  _applySafeArea() {
+    const s = safe(() => this.wa.safeAreaInset, null) || {};
+    const c = safe(() => this.wa.contentSafeAreaInset, null) || {};
+    const root = document.documentElement.style;
+    ['top', 'right', 'bottom', 'left'].forEach(k => root.setProperty('--tg-' + k, ((s[k] || 0) + (c[k] || 0)) + 'px'));
+  }
+  ready() { safe(() => this.wa.ready()); }          // сообщаем Telegram, что приложение готово (убирает загрузочный экран)
+
+  getLanguage() { return safe(() => this.wa.initDataUnsafe.user.language_code, null) || super.getLanguage(); }
+  getPlayerName() { return safe(() => this.wa.initDataUnsafe.user.first_name || null, null); }
+  isPersonalized() { return safe(() => !!this.wa.initDataUnsafe.user, false); }
+
+  // Рекорд в Telegram CloudStorage (Bot API 6.9+). Данные на клиенте не «защищены» — это просто синхронизация.
+  _cloudGet(key) {
+    return new Promise(res => {
+      try { this.wa.CloudStorage.getItem(key, (err, val) => res(err ? null : val)); } catch (e) { res(null); }
+    });
+  }
+  _cloudSet(key, value) {
+    return new Promise(res => {
+      try { this.wa.CloudStorage.setItem(key, String(value), (err, ok) => res(!err && !!ok)); } catch (e) { res(false); }
+    });
+  }
+  async setCloudStorage(key, value) { return this._atLeast('6.9') ? this._cloudSet(key, value) : false; }
+  async _loadRemoteHighScore() {
+    if (!this._atLeast('6.9')) return null;
+    const v = await this._cloudGet(PLATFORM_CONFIG.remoteScoreKey);
+    return v === '' ? null : v;
+  }
+  async _saveRemoteHighScore(score) { await this.setCloudStorage(PLATFORM_CONFIG.remoteScoreKey, score); }
+
+  haptic(type) {
+    const h = safe(() => this.wa.HapticFeedback, null);
+    if (!h) return;
+    safe(() => {
+      if (type === 'error' || type === 'success') h.notificationOccurred(type);
+      else h.impactOccurred(type === 'heavy' ? 'heavy' : type === 'medium' ? 'medium' : 'light');
+    });
+  }
+  destroy() {
+    this._listeners.forEach(([e, f]) => safe(() => this.wa.offEvent(e, f)));
+    this._listeners = [];
+  }
+  // Реклама: у Telegram WebApp нет собственного рекламного API => interstitial 'unavailable', rewarded false (из базового класса).
+}
+
+/* ---------- Выбор платформы ---------- */
+function detectPlatform() {
+  const forced = String(PLATFORM_CONFIG.forcePlatform || URL_PARAMS.get('platform') || '').toLowerCase();
+  if (['web', 'yandex', 'vk', 'telegram'].includes(forced)) return forced;
+  // VK добавляет launch-параметры vk_* в query-строку
+  if (URL_PARAMS.has('vk_app_id') || URL_PARAMS.has('vk_user_id') || URL_PARAMS.has('vk_platform')) return 'vk';
+  // Telegram передаёт launch-параметры tgWebApp* во фрагменте (hash)
+  if (/tgWebApp(Data|Version|Platform)=/.test(location.hash)) return 'telegram';
+  // Яндекс Игры: игра открыта с домена *.yandex.* либо внутри iframe с yandex-родителем
+  const hints = [location.hostname, document.referrer].concat(safe(() => Array.from(location.ancestorOrigins || []), [])).join(' ');
+  if (/yandex|yagames/i.test(hints) || window.YaGames) return 'yandex';
+  return 'web';
+}
+function createAdapter(kind) {
+  switch (kind) {
+    case 'yandex': return new YandexAdapter();
+    case 'vk': return new VKAdapter();
+    case 'telegram': return new TelegramAdapter();
+    default: return new WebAdapter();
+  }
+}
+
+/* ---------------------------------------------------------------------
+ * 4) ИГРА
+ * ------------------------------------------------------------------- */
+(() => {
+'use strict';
+
+/* ================= Constants ================= */
+const W = 360, H = 640;
+const FLOOR = 596;
+const SPARK_X = 105;
+const R_VIS = 9, R_HIT = 5.6;           // хитбокс заметно меньше видимого размера
+const GRAVITY = 1450, JUMP_V = -415;
+const PIPE_W = 62, PIPE_SPACING = 235;
+const PALETTE = [190, 315, 130, 38, 265, 350, 165, 55]; // оттенки, смена каждые 10 очков
+const RESUME_HOLD = 1.5;                // секунд «приготовься» после паузы/рекламы
+const KEYS = PLATFORM_CONFIG.storageKeys;
+
+/* ================= Platform glue ================= */
+let platform = new WebAdapter();        // временная заглушка до завершения boot()
+let booting = true;
+
+/* ---- i18n (язык берём у платформы) ---- */
+const I18N = {
+  ru: { tap: 'Нажми, чтобы лететь', hint: 'Пробел  /  клик  /  тап', best: 'РЕКОРД', over: 'GAME OVER', score: 'СЧЁТ',
+        newBest: '★ НОВЫЙ РЕКОРД ★', again: 'Нажми, чтобы повторить', revive: '▶ ПРОДОЛЖИТЬ · РЕКЛАМА',
+        pause: 'ПАУЗА', ready: 'ПРИГОТОВЬСЯ', adFail: 'Реклама недоступна', loading: 'Загрузка…' },
+  en: { tap: 'Tap to fly', hint: 'Space  /  click  /  tap', best: 'BEST', over: 'GAME OVER', score: 'SCORE',
+        newBest: '★ NEW BEST ★', again: 'Tap to retry', revive: '▶ CONTINUE · WATCH AD',
+        pause: 'PAUSED', ready: 'GET READY', adFail: 'Ad unavailable', loading: 'Loading…' }
+};
+let lang = 'ru';
+const T = k => I18N[lang][k];
+const pickLang = code => (['ru', 'be', 'kk', 'uk', 'uz'].includes(String(code || '').toLowerCase().slice(0, 2)) ? 'ru' : 'en');
+
+const track = (name, params) => safe(() => platform.trackEvent(name, params));
+
+/* ================= Setup ================= */
+const canvas = document.getElementById('c');
+const ctx = canvas.getContext('2d');
+const stage = document.getElementById('stage');
+const wrap = document.getElementById('wrap');
+const sndBtn = document.getElementById('snd');
+
+let scale = 1;
+function resize() {
+  // Доступная область = размер #stage минус padding (safe-area + Telegram insets)
+  const cs = getComputedStyle(stage);
+  const availW = stage.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight);
+  const availH = stage.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom);
+  if (availW <= 0 || availH <= 0) return;
+  const k = Math.min(availW / W, availH / H);
+  const dpr = Math.min(window.devicePixelRatio || 1, 3);
+  const cw = Math.max(1, Math.floor(W * k)), ch = Math.max(1, Math.floor(H * k));
+  canvas.style.width = cw + 'px';
+  canvas.style.height = ch + 'px';
+  canvas.width = Math.floor(cw * dpr);
+  canvas.height = Math.floor(ch * dpr);
+  scale = canvas.width / W;
+}
+window.addEventListener('resize', resize);
+window.addEventListener('orientationchange', resize);
+if ('ResizeObserver' in window) new ResizeObserver(resize).observe(stage);
+if (window.visualViewport) window.visualViewport.addEventListener('resize', resize);
+resize();
+
+/* ================= Audio ================= */
+let actx = null, master = null, muted = store.get(KEYS.muted) === '1';
+sndBtn.textContent = muted ? '🔇' : '🔊';
+
+function ensureAudio() {
+  if (!actx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) return;
+    actx = new AC();
+    master = actx.createGain();
+    master.gain.value = muted ? 0 : 0.6;
+    master.connect(actx.destination);
+  }
+  if (actx.state === 'suspended' && !isPaused()) actx.resume().catch(() => {});
+}
+const suspendAudio = () => { if (actx && actx.state === 'running') actx.suspend().catch(() => {}); };
+const resumeAudio = () => { if (actx && actx.state === 'suspended') actx.resume().catch(() => {}); };
+
+function tone(f1, f2, dur, type, vol, delay = 0) {
+  if (!actx || muted) return;
+  const t = actx.currentTime + delay;
+  const o = actx.createOscillator(), g = actx.createGain();
+  o.type = type;
+  o.frequency.setValueAtTime(f1, t);
+  if (f2 !== f1) o.frequency.exponentialRampToValueAtTime(f2, t + dur);
+  g.gain.setValueAtTime(0.0001, t);
+  g.gain.exponentialRampToValueAtTime(vol, t + 0.008);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  o.connect(g); g.connect(master);
+  o.start(t); o.stop(t + dur + 0.03);
+}
+function noise(dur, vol, f1, f2) {
+  if (!actx || muted) return;
+  const t = actx.currentTime;
+  const len = Math.floor(actx.sampleRate * dur);
+  const buf = actx.createBuffer(1, len, actx.sampleRate);
+  const d = buf.getChannelData(0);
+  for (let i = 0; i < len; i++) d[i] = Math.random() * 2 - 1;
+  const src = actx.createBufferSource(); src.buffer = buf;
+  const flt = actx.createBiquadFilter(); flt.type = 'lowpass';
+  flt.frequency.setValueAtTime(f1, t);
+  flt.frequency.exponentialRampToValueAtTime(f2, t + dur);
+  const g = actx.createGain();
+  g.gain.setValueAtTime(vol, t);
+  g.gain.exponentialRampToValueAtTime(0.0001, t + dur);
+  src.connect(flt); flt.connect(g); g.connect(master);
+  src.start(t);
+}
+const sfx = {
+  jump() { tone(380, 820, 0.11, 'sine', 0.22); tone(760, 1200, 0.06, 'triangle', 0.05); },
+  score(n) {
+    const base = 523.25 * Math.pow(2, ((n / 10) | 0) % 4 / 12 * 2);
+    tone(base, base, 0.35, 'triangle', 0.16);
+    tone(base * 1.25, base * 1.25, 0.35, 'triangle', 0.12, 0.05);
+    tone(base * 1.5, base * 1.5, 0.45, 'sine', 0.12, 0.10);
+  },
+  crash() {
+    noise(0.7, 0.8, 4000, 80);
+    tone(140, 28, 0.8, 'sine', 0.7);
+    tone(90, 30, 0.5, 'sawtooth', 0.18);
+  },
+  levelUp() { [0, 1, 2, 3].forEach(i => tone(440 * Math.pow(1.26, i), 440 * Math.pow(1.26, i), 0.25, 'square', 0.07, i * 0.07)); }
+};
+sndBtn.addEventListener('pointerdown', e => {
+  e.stopPropagation(); e.preventDefault();
+  ensureAudio();
+  muted = !muted;
+  if (master) master.gain.value = muted ? 0 : 0.6;
+  sndBtn.textContent = muted ? '🔇' : '🔊';
+  store.set(KEYS.muted, muted ? '1' : '0');
+});
+
+/* ================= Pause system =================
+ * Причины паузы: 'hidden' (вкладка скрыта), 'platform' (VK/Telegram свернули игру), 'ad' (идёт реклама).
+ * Пока есть хоть одна причина — физика, спавн, таймеры и Web Audio остановлены.
+ */
+const pauseReasons = new Set();
+const isPaused = () => pauseReasons.size > 0;
+let resumeHold = 0;
+let last = performance.now();
+
+function addPause(reason) {
+  const was = isPaused();
+  pauseReasons.add(reason);
+  if (!was) {
+    suspendAudio();
+    safe(() => platform.pauseIfNeeded());
+  }
+}
+function removePause(reason) {
+  if (!pauseReasons.delete(reason)) return;
+  if (!isPaused()) {
+    resumeAudio();
+    safe(() => platform.resumeIfNeeded());
+    last = performance.now();                      // чтобы не было скачка dt
+    if (state === 'playing') resumeHold = RESUME_HOLD; // мягкий возврат: «3-2-1» перед продолжением
+  }
+}
+document.addEventListener('visibilitychange', () => document.hidden ? addPause('hidden') : removePause('hidden'));
+if (document.hidden) addPause('hidden');
+
+/** Выполнить показ рекламы с паузой игры/звука; любые ошибки безопасно гасим. */
+async function runAd(fn) {
+  addPause('ad');
+  try { return await fn(); }
+  catch (e) { dbg('ad error', e); return undefined; }
+  finally { removePause('ad'); inputLockUntil = performance.now() + 500; }
+}
+
+/* Gameplay-разметка для платформ (Яндекс: GameplayAPI.start/stop) */
+let gpActive = false;
+function syncGameplay() {
+  const want = !booting && state === 'playing' && !isPaused() && resumeHold <= 0;
+  if (want !== gpActive) {
+    gpActive = want;
+    safe(() => want ? platform.gameplayStart() : platform.gameplayStop());
+  }
+}
+
+/* ================= State ================= */
+let state = 'start';           // start | playing | over
+let score = 0, best = sanitizeScore(store.get(KEYS.best)) || 0;
+let newBest = false;
+let overTime = 0;
+let time = 0;
+let busy = false, inputLockUntil = 0;
+let usedRevive = false;
+let toast = { text: '', t: 0 };
+
+// Политика межстраничной рекламы
+const sessionStart = performance.now();
+let gameOversSinceAd = 0, lastAdTime = -1e9;
+
+const spark = { x: SPARK_X, y: H / 2 - 30, vy: 0, alive: true, pulse: 0 };
+let pipes = [];
+let parts = [];
+let rings = [];
+let shake = 0, flash = 0, scorePop = 0, bgScroll = 0, floorScroll = 0;
+let hue = PALETTE[0];
+let lastGapY = H / 2 - 20;
+
+/* Фоновые «дорожки» микросхемы */
+const traces = [];
+(function genTraces() {
+  let seed = 1337;
+  const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+  for (let i = 0; i < 16; i++) {
+    const pts = [];
+    let x = rnd() * W, y = 30 + rnd() * (FLOOR - 60);
+    pts.push([x, y]);
+    const segs = 2 + Math.floor(rnd() * 3);
+    for (let s = 0; s < segs; s++) {
+      const len = 30 + rnd() * 80;
+      const dir = rnd() < 0.5 ? 1 : -1;
+      x += len; pts.push([x, y]);
+      const d = 20 + rnd() * 40;
+      x += d; y += d * dir; pts.push([x, y]);
+    }
+    traces.push({ pts, a: 0.25 + rnd() * 0.4 });
+  }
+})();
+
+/* ================= Helpers ================= */
+const col = (a = 1, l = 60) => `hsla(${hue},100%,${l}%,${a})`;
+const rand = (a, b) => a + Math.random() * (b - a);
+const currentGap = () => Math.max(176, 204 - score * 0.9);
+const currentSpeed = () => Math.min(205, 150 + score * 1.6);
+
+function addPart(x, y, vx, vy, life, size, h, drag = 0) {
+  if (parts.length > 500) return;
+  parts.push({ x, y, vx, vy, life, max: life, size, h, drag });
+}
+
+function reset() {
+  score = 0; newBest = false; usedRevive = false;
+  pipes = []; parts = []; rings = [];
+  spark.y = H / 2 - 30; spark.vy = 0; spark.alive = true;
+  lastGapY = H / 2 - 20;
+  hue = PALETTE[0];
+  shake = 0; flash = 0; resumeHold = 0;
+}
+
+function spawnPipe() {
+  const gap = currentGap();
+  const minC = 70 + gap / 2, maxC = FLOOR - 70 - gap / 2;
+  const lo = Math.max(minC, lastGapY - 150), hi = Math.min(maxC, lastGapY + 150);
+  const c = rand(lo, hi);
+  lastGapY = c;
+  const lastP = pipes[pipes.length - 1];
+  const x = lastP ? lastP.x + PIPE_SPACING : W + 80;
+  pipes.push({ x, gapY: c, gap, scored: false });
+}
+
+function jump() {
+  spark.vy = JUMP_V;
+  spark.pulse = 1;
+  sfx.jump();
+  for (let i = 0; i < 3; i++) {
+    addPart(spark.x - 2 + rand(-3, 3), spark.y + 6, rand(-45, 25), rand(70, 190), rand(0.25, 0.5), rand(1.2, 2.6), hue + rand(-15, 15), 1.5);
+  }
+}
+
+function die() {
+  if (!spark.alive) return;
+  spark.alive = false;
+  state = 'over';
+  overTime = 0;
+  shake = 16; flash = 0.8;
+  sfx.crash();
+  safe(() => platform.haptic('error'));
+  for (let i = 0; i < 70; i++) {
+    const a = Math.random() * Math.PI * 2, s = rand(40, 420);
+    addPart(spark.x, spark.y, Math.cos(a) * s, Math.sin(a) * s, rand(0.5, 1.3), rand(1.4, 3.6), hue + rand(-30, 30), 1.8);
+  }
+  rings.push({ x: spark.x, y: spark.y, r: 6, life: 0.6, max: 0.6 });
+  if (score > best) {
+    best = score; newBest = true;
+    safe(() => platform.saveHighScore(best));      // локально + платформа (асинхронно, ошибки гасятся внутри)
+  }
+  safe(() => platform.submitLeaderboard(score));   // no-op, если таблицы нет
+  gameOversSinceAd++;
+  track('game_over', { score, best });
+}
+
+/* ================= Game flow / ads ================= */
+function startRun() {
+  reset();
+  state = 'playing';
+  spawnPipe();
+  jump();
+  track('game_started', {});
+}
+
+function shouldShowInterstitial() {
+  const a = PLATFORM_CONFIG.ads, now = performance.now();
+  return safe(() => platform.hasInterstitial(), false)
+    && gameOversSinceAd >= a.interstitialEveryNGameOvers
+    && now - lastAdTime >= a.interstitialMinIntervalMs
+    && now - sessionStart >= a.noAdsFirstMs;
+}
+
+async function restartFlow() {
+  if (shouldShowInterstitial()) {
+    busy = true;
+    gameOversSinceAd = 0;                           // считаем попытку, чтобы не долбить рекламой при ошибках
+    const r = await runAd(() => platform.showInterstitial('gameover'));
+    busy = false;
+    if (r === 'shown') {
+      lastAdTime = performance.now();
+      reset(); state = 'start';                     // после рекламы — на стартовый экран, без резкого старта
+      return;
+    }
+  }
+  startRun();
+}
+
+function canRevive() {
+  return PLATFORM_CONFIG.ads.rewardedRevive && state === 'over' && !spark.alive && !usedRevive && score >= 1
+    && safe(() => platform.canShowRewarded(), false);
+}
+
+async function tryRevive() {
+  if (booting || busy || isPaused() || overTime < 0.55 || !canRevive()) return;
+  busy = true;
+  const ok = await runAd(() => platform.showRewarded('revive'));
+  busy = false;
+  if (ok === true) {
+    lastAdTime = performance.now();
+    track('rewarded_watched', { placement: 'revive' });
+    applyRevive();
+  } else {
+    toast = { text: T('adFail'), t: 2 };
+  }
+}
+
+function applyRevive() {
+  usedRevive = true;
+  // Ближайшая впереди труба; ставим искру в центр её окна и отодвигаем трубы вперёд, чтобы был запас
+  const p = pipes.find(q => q.x + PIPE_W > spark.x - 20);
+  if (p) {
+    spark.y = p.gapY;
+    const dx = spark.x + 150 - p.x;
+    if (dx > 0) pipes.forEach(q => { q.x += dx; });
+  } else {
+    spark.y = H / 2 - 30;
+  }
+  spark.vy = 0; spark.alive = true; spark.pulse = 1;
+  shake = 0; flash = 0.3;
+  state = 'playing';
+  resumeHold = RESUME_HOLD;
+}
+
+/* ================= Input ================= */
+function reviveRect() { return { x: 60, y: 150 + 240, w: 240, h: 44 }; }
+
+function action(lx, ly) {
+  if (booting || busy || isPaused() || performance.now() < inputLockUntil) return;
+  if (state === 'playing') {
+    if (resumeHold > 0) return;
+    ensureAudio(); jump(); return;
+  }
+  ensureAudio();
+  if (state === 'start') { startRun(); return; }
+  if (state === 'over') {
+    if (overTime < 0.55) return;
+    if (lx != null && canRevive()) {
+      const r = reviveRect();
+      if (lx >= r.x && lx <= r.x + r.w && ly >= r.y && ly <= r.y + r.h) { tryRevive(); return; }
+    }
+    restartFlow();
+  }
+}
+wrap.addEventListener('pointerdown', e => {
+  if (e.target === sndBtn) return;
+  e.preventDefault();
+  const r = canvas.getBoundingClientRect();
+  action((e.clientX - r.left) / r.width * W, (e.clientY - r.top) / r.height * H);
+});
+window.addEventListener('keydown', e => {
+  if (e.code === 'Space' || e.code === 'ArrowUp' || e.code === 'KeyW') {
+    e.preventDefault();
+    if (!e.repeat) action(null, null);
+  } else if (e.code === 'KeyR') {
+    tryRevive();
+  }
+});
+['contextmenu', 'gesturestart', 'dblclick'].forEach(ev => document.addEventListener(ev, e => e.preventDefault()));
+document.addEventListener('touchmove', e => e.preventDefault(), { passive: false });
+
+/* ================= Update ================= */
+function update(dt) {
+  time += dt;
+  const target = PALETTE[Math.floor(score / 10) % PALETTE.length];
+  const diff = ((target - hue + 540) % 360) - 180;
+  hue = (hue + diff * Math.min(1, dt * 3) + 360) % 360;
+
+  const speed = state === 'playing' ? currentSpeed() : (state === 'start' ? 70 : 0);
+  bgScroll = (bgScroll + speed * 0.25 * dt) % W;
+  if (state !== 'over') floorScroll = (floorScroll + speed * dt) % 40;
+
+  if (state === 'start') {
+    spark.y = H / 2 - 30 + Math.sin(time * 3) * 12;
+    spark.pulse = (Math.sin(time * 5) + 1) / 2 * 0.6;
+    if (Math.random() < 0.6) trail(speed);
+  }
+
+  if (state === 'playing') {
+    spark.vy += GRAVITY * dt;
+    if (spark.vy > 620) spark.vy = 620;
+    spark.y += spark.vy * dt;
+    spark.pulse = Math.max(0, spark.pulse - dt * 4);
+    if (spark.y < R_HIT) { spark.y = R_HIT; if (spark.vy < 0) spark.vy = 0; }
+
+    for (let i = 0; i < pipes.length; i++) pipes[i].x -= speed * dt;
+    if (pipes.length && pipes[0].x + PIPE_W < -20) pipes.shift();
+    const lastP = pipes[pipes.length - 1];
+    if (!lastP || lastP.x <= W + 80 - PIPE_SPACING) spawnPipe();
+
+    trail(speed); trail(speed);
+
+    for (const p of pipes) {
+      if (!p.scored && p.x + PIPE_W < spark.x - R_HIT) {
+        p.scored = true; score++; scorePop = 1;
+        sfx.score(score);
+        rings.push({ x: spark.x, y: spark.y, r: 8, life: 0.45, max: 0.45 });
+        for (let k = 0; k < 8; k++) {
+          const a = Math.random() * Math.PI * 2;
+          addPart(spark.x, spark.y, Math.cos(a) * 90, Math.sin(a) * 90, 0.4, 2, hue, 2);
+        }
+        if (score % 10 === 0) { sfx.levelUp(); flash = Math.max(flash, 0.25); safe(() => platform.haptic('medium')); }
+      }
+      if (circleRect(spark.x, spark.y, R_HIT, p.x, 0, PIPE_W, p.gapY - p.gap / 2) ||
+          circleRect(spark.x, spark.y, R_HIT, p.x, p.gapY + p.gap / 2, PIPE_W, FLOOR - (p.gapY + p.gap / 2))) {
+        die(); break;
+      }
+    }
+    if (spark.alive && spark.y + R_HIT >= FLOOR) { spark.y = FLOOR - R_HIT; die(); }
+  }
+
+  if (state === 'over') overTime += dt;
+
+  let j = 0;
+  for (let i = 0; i < parts.length; i++) {
+    const p = parts[i];
+    p.life -= dt;
+    if (p.life <= 0) continue;
+    const d = Math.max(0, 1 - p.drag * dt);
+    p.vx *= d; p.vy *= d;
+    p.x += p.vx * dt; p.y += p.vy * dt;
+    parts[j++] = p;
+  }
+  parts.length = j;
+  j = 0;
+  for (let i = 0; i < rings.length; i++) {
+    const r = rings[i];
+    r.life -= dt; r.r += 120 * dt;
+    if (r.life > 0) rings[j++] = r;
+  }
+  rings.length = j;
+
+  shake *= Math.exp(-dt * 7); if (shake < 0.1) shake = 0;
+  flash = Math.max(0, flash - dt * 2.2);
+  scorePop = Math.max(0, scorePop - dt * 5);
+}
+
+function trail(speed) {
+  addPart(spark.x - 3 + rand(-2, 2), spark.y + rand(-3, 3), -speed * rand(0.4, 0.9), rand(-14, 14), rand(0.35, 0.65), rand(2.5, 5), hue + rand(-12, 12), 0.5);
+}
+
+function circleRect(cx, cy, r, rx, ry, rw, rh) {
+  if (rh <= 0) return false;
+  const nx = Math.max(rx, Math.min(cx, rx + rw));
+  const ny = Math.max(ry, Math.min(cy, ry + rh));
+  const dx = cx - nx, dy = cy - ny;
+  return dx * dx + dy * dy < r * r;
+}
+
+/* ================= Render ================= */
+function drawBackground() {
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, '#04061a');
+  g.addColorStop(1, '#0a0620');
+  ctx.fillStyle = g;
+  ctx.fillRect(0, 0, W, H);
+
+  const rg = ctx.createRadialGradient(W / 2, FLOOR, 10, W / 2, FLOOR, 360);
+  rg.addColorStop(0, `hsla(${hue},100%,50%,0.13)`);
+  rg.addColorStop(1, 'hsla(0,0%,0%,0)');
+  ctx.fillStyle = rg;
+  ctx.fillRect(0, 0, W, H);
+
+  ctx.lineWidth = 1;
+  ctx.strokeStyle = `hsla(${hue},80%,60%,0.055)`;
+  ctx.beginPath();
+  const off = (bgScroll * 0.8) % 40;
+  for (let x = -off; x <= W; x += 40) { ctx.moveTo(x + .5, 0); ctx.lineTo(x + .5, FLOOR); }
+  for (let y = 0; y <= FLOOR; y += 40) { ctx.moveTo(0, y + .5); ctx.lineTo(W, y + .5); }
+  ctx.stroke();
+
+  ctx.lineWidth = 1.5;
+  ctx.lineJoin = 'round';
+  for (let rep = -1; rep <= 1; rep++) {
+    const ox = rep * W - bgScroll;
+    for (const t of traces) {
+      ctx.strokeStyle = `hsla(${hue},90%,60%,${t.a * 0.16})`;
+      ctx.beginPath();
+      ctx.moveTo(t.pts[0][0] + ox, t.pts[0][1]);
+      for (let i = 1; i < t.pts.length; i++) ctx.lineTo(t.pts[i][0] + ox, t.pts[i][1]);
+      ctx.stroke();
+      const e = t.pts[t.pts.length - 1], s = t.pts[0];
+      ctx.fillStyle = `hsla(${hue},90%,65%,${t.a * 0.3})`;
+      ctx.beginPath(); ctx.arc(e[0] + ox, e[1], 3, 0, 6.283); ctx.arc(s[0] + ox, s[1], 2, 0, 6.283); ctx.fill();
+    }
+  }
+}
+
+function drawFloor() {
+  ctx.fillStyle = '#05061a';
+  ctx.fillRect(0, FLOOR, W, H - FLOOR);
+  ctx.save();
+  ctx.shadowBlur = 14; ctx.shadowColor = col(1);
+  ctx.strokeStyle = col(0.95); ctx.lineWidth = 2.5;
+  ctx.beginPath(); ctx.moveTo(0, FLOOR); ctx.lineTo(W, FLOOR); ctx.stroke();
+  ctx.restore();
+  ctx.strokeStyle = col(0.25); ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  for (let x = -floorScroll; x < W + 40; x += 40) {
+    ctx.moveTo(x, FLOOR + 6); ctx.lineTo(x + 20, FLOOR + 6);
+    ctx.moveTo(x + 10, FLOOR + 18); ctx.lineTo(x + 40, FLOOR + 18);
+  }
+  ctx.stroke();
+}
+
+function drawBlock(x, y, w, h, capTop) {
+  if (h <= 0) return;
+  ctx.fillStyle = col(0.10, 50);
+  ctx.fillRect(x, y, w, h);
+  ctx.save();
+  ctx.beginPath(); ctx.rect(x, y, w, h); ctx.clip();
+  ctx.strokeStyle = col(0.13); ctx.lineWidth = 1.5;
+  ctx.beginPath();
+  const o = (time * 40) % 24;
+  for (let yy = y - 24 + o; yy < y + h + 24; yy += 24) { ctx.moveTo(x, yy + 12); ctx.lineTo(x + w, yy); }
+  ctx.stroke();
+  ctx.restore();
+
+  ctx.save();
+  ctx.shadowBlur = 18; ctx.shadowColor = col(1);
+  ctx.strokeStyle = col(1, 62); ctx.lineWidth = 2.5;
+  ctx.strokeRect(x + 1, y + 1, w - 2, h - 2);
+  const cy = capTop ? y + h - 5 : y;
+  ctx.fillStyle = col(1, 70);
+  ctx.fillRect(x - 5, cy, w + 10, 5);
+  ctx.shadowBlur = 8; ctx.shadowColor = '#fff';
+  ctx.fillStyle = 'rgba(255,255,255,.85)';
+  ctx.fillRect(x - 3, cy + 1.5, w + 6, 2);
+  ctx.restore();
+}
+
+function drawPipes() {
+  for (const p of pipes) {
+    if (p.x > W + 20 || p.x + PIPE_W < -20) continue;
+    drawBlock(p.x, -4, PIPE_W, p.gapY - p.gap / 2 + 4, true);
+    drawBlock(p.x, p.gapY + p.gap / 2, PIPE_W, FLOOR - (p.gapY + p.gap / 2), false);
+  }
+}
+
+function drawParticles() {
+  ctx.save();
+  ctx.globalCompositeOperation = 'lighter';
+  for (const p of parts) {
+    const t = p.life / p.max;
+    ctx.fillStyle = `hsla(${p.h},100%,${55 + 25 * t}%,${t * 0.9})`;
+    ctx.beginPath();
+    ctx.arc(p.x, p.y, Math.max(0.3, p.size * (0.3 + 0.7 * t)), 0, 6.283);
+    ctx.fill();
+  }
+  ctx.restore();
+  for (const r of rings) {
+    ctx.strokeStyle = col(r.life / r.max * 0.8);
+    ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(r.x, r.y, r.r, 0, 6.283); ctx.stroke();
+  }
+}
+
+function drawSpark() {
+  if (!spark.alive) return;
+  const pr = spark.pulse;
+  const r = R_VIS + pr * 2.5;
+  ctx.save();
+  const g = ctx.createRadialGradient(spark.x, spark.y, 0, spark.x, spark.y, r * 3.2);
+  g.addColorStop(0, col(0.5 + pr * 0.2));
+  g.addColorStop(1, col(0));
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(spark.x, spark.y, r * 3.2, 0, 6.283); ctx.fill();
+  ctx.shadowBlur = 24 + pr * 12; ctx.shadowColor = col(1);
+  ctx.fillStyle = col(1, 62);
+  ctx.beginPath(); ctx.arc(spark.x, spark.y, r, 0, 6.283); ctx.fill();
+  ctx.shadowBlur = 10; ctx.shadowColor = '#fff';
+  ctx.fillStyle = '#fff';
+  ctx.beginPath(); ctx.arc(spark.x, spark.y, r * 0.55, 0, 6.283); ctx.fill();
+  ctx.restore();
+  if (state === 'start') {
+    const k = (time * 1.2) % 1;
+    ctx.strokeStyle = col((1 - k) * 0.6); ctx.lineWidth = 2;
+    ctx.beginPath(); ctx.arc(spark.x, spark.y, r + k * 30, 0, 6.283); ctx.stroke();
+  }
+}
+
+function glowText(txt, x, y, size, color, blur, align = 'center', alpha = 1) {
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.font = `900 ${size}px "Trebuchet MS", Verdana, sans-serif`;
+  ctx.textAlign = align; ctx.textBaseline = 'middle';
+  ctx.shadowBlur = blur; ctx.shadowColor = col(1);
+  ctx.fillStyle = color;
+  ctx.fillText(txt, x, y);
+  ctx.shadowBlur = blur * 0.4;
+  ctx.fillText(txt, x, y);
+  ctx.restore();
+}
+
+function roundRect(x, y, w, h, r) {
+  ctx.beginPath();
+  ctx.moveTo(x + r, y);
+  ctx.arcTo(x + w, y, x + w, y + h, r);
+  ctx.arcTo(x + w, y + h, x, y + h, r);
+  ctx.arcTo(x, y + h, x, y, r);
+  ctx.arcTo(x, y, x + w, y, r);
+  ctx.closePath();
+}
+
+function drawUI() {
+  if (state === 'playing') {
+    const s = 1 + scorePop * 0.25;
+    ctx.save();
+    ctx.translate(W / 2, 78); ctx.scale(s, s);
+    glowText(String(score), 0, 0, 64, '#fff', 22);
+    ctx.restore();
+  }
+  if (state === 'start') {
+    const pulse = 1 + Math.sin(time * 2.5) * 0.03;
+    ctx.save();
+    ctx.translate(W / 2, 150); ctx.scale(pulse, pulse);
+    glowText('NEON', 0, -26, 58, '#fff', 26);
+    glowText('SPARK', 0, 34, 58, col(1, 68), 30);
+    ctx.restore();
+    const a = 0.55 + 0.45 * Math.sin(time * 4);
+    if (booting) {
+      glowText(T('loading'), W / 2, 440, 20, '#fff', 10, 'center', a);
+    } else {
+      glowText(T('tap'), W / 2, 440, 22, '#fff', 12, 'center', a);
+      glowText(T('hint'), W / 2, 476, 13, 'rgba(200,220,255,.7)', 0, 'center', 0.8);
+    }
+    if (best > 0) glowText(T('best') + ': ' + best, W / 2, 530, 16, col(1, 70), 10);
+  }
+  if (state === 'over') {
+    const t = Math.min(1, overTime / 0.35);
+    const e = 1 - Math.pow(1 - t, 3);
+    const hasBtn = canRevive();
+    const py = hasBtn ? 150 : 170, ph = hasBtn ? 346 : 300, px = 40, pw = W - 80;
+    ctx.save();
+    ctx.globalAlpha = e;
+    ctx.fillStyle = 'rgba(2,3,12,.55)'; ctx.fillRect(0, 0, W, H);
+    ctx.translate(0, (1 - e) * 30);
+    roundRect(px, py, pw, ph, 18);
+    ctx.fillStyle = 'rgba(8,10,28,.88)'; ctx.fill();
+    ctx.shadowBlur = 20; ctx.shadowColor = col(1);
+    ctx.strokeStyle = col(1, 62); ctx.lineWidth = 2.5; ctx.stroke();
+    ctx.restore();
+
+    ctx.save();
+    ctx.globalAlpha = e;
+    ctx.translate(0, (1 - e) * 30);
+    glowText(T('over'), W / 2, py + 44, 34, '#fff', 18);
+    glowText(T('score'), W / 2, py + 92, 13, 'rgba(200,220,255,.75)', 0);
+    glowText(String(score), W / 2, py + 132, 58, col(1, 68), 22);
+    glowText(T('best') + '  ' + best, W / 2, py + 184, 20, '#fff', 8);
+    if (newBest && score > 0) {
+      glowText(T('newBest'), W / 2, py + 214, 16, col(1, 70), 12, 'center', 0.6 + 0.4 * Math.sin(time * 8));
+    }
+    if (hasBtn) {
+      const r = reviveRect();
+      const pulse = 0.75 + 0.25 * Math.sin(time * 5);
+      ctx.save();
+      roundRect(r.x, r.y, r.w, r.h, 12);
+      ctx.fillStyle = col(0.14 * pulse + 0.06, 50); ctx.fill();
+      ctx.shadowBlur = 14; ctx.shadowColor = col(1);
+      ctx.strokeStyle = col(1, 65); ctx.lineWidth = 2; ctx.stroke();
+      ctx.restore();
+      glowText(T('revive'), W / 2, r.y + r.h / 2 + 1, 15, '#fff', 8);
+    }
+    if (overTime > 0.55) {
+      glowText(T('again'), W / 2, py + (hasBtn ? 316 : 262), 17, '#fff', 10, 'center', 0.55 + 0.45 * Math.sin(time * 4));
+    }
+    ctx.restore();
+  }
+  if (toast.t > 0) {
+    glowText(toast.text, W / 2, H - 40, 16, '#fff', 8, 'center', Math.min(1, toast.t));
+  }
+}
+
+function drawPauseOverlays() {
+  if (booting) return;
+  if (isPaused() && state === 'playing') {
+    ctx.fillStyle = 'rgba(2,3,12,.6)'; ctx.fillRect(0, 0, W, H);
+    glowText(T('pause'), W / 2, H / 2, 40, '#fff', 20);
+  } else if (resumeHold > 0 && state === 'playing') {
+    ctx.fillStyle = 'rgba(2,3,12,.35)'; ctx.fillRect(0, 0, W, H);
+    glowText(T('ready'), W / 2, H / 2 - 50, 22, '#fff', 12);
+    glowText(String(Math.ceil(resumeHold / (RESUME_HOLD / 3))), W / 2, H / 2 + 10, 80, col(1, 68), 28);
+  }
+}
+
+function render() {
+  ctx.setTransform(scale, 0, 0, scale, 0, 0);
+  ctx.save();
+  if (shake > 0) ctx.translate(rand(-shake, shake), rand(-shake, shake));
+  drawBackground();
+  drawPipes();
+  drawFloor();
+  drawParticles();
+  drawSpark();
+  ctx.restore();
+  if (flash > 0) {
+    ctx.fillStyle = `rgba(255,255,255,${Math.min(1, flash) * 0.5})`;
+    ctx.fillRect(0, 0, W, H);
+  }
+  const v = ctx.createRadialGradient(W / 2, H / 2, H * 0.35, W / 2, H / 2, H * 0.75);
+  v.addColorStop(0, 'rgba(0,0,0,0)'); v.addColorStop(1, 'rgba(0,0,0,.45)');
+  ctx.fillStyle = v; ctx.fillRect(0, 0, W, H);
+  drawUI();
+  drawPauseOverlays();
+}
+
+/* ================= Loop ================= */
+function frame(now) {
+  let dt = (now - last) / 1000;
+  last = now;
+  if (dt > 1 / 20) dt = 1 / 20;
+  if (toast.t > 0) toast.t -= dt;
+
+  if (!isPaused()) {
+    if (resumeHold > 0) resumeHold -= dt;      // «приготовься»: мир заморожен, идёт только отсчёт
+    else update(dt);
+  }
+  syncGameplay();
+  render();
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+/* =====================================================================
+ * 5) BOOT: определить платформу → init SDK (с таймаутом) → fallback на Web
+ * ===================================================================== */
+(async function boot() {
+  const handlers = {
+    onPause: () => addPause('platform'),
+    onResume: () => removePause('platform'),
+    onViewportChange: resize
+  };
+  const kind = detectPlatform();
+  dbg('detected platform:', kind);
+
+  let adapter = createAdapter(kind);
+  adapter.setHandlers(handlers);
+  try {
+    await withTimeout(adapter.init(), PLATFORM_CONFIG.initTimeoutMs, 'platform init');
+  } catch (e) {
+    // SDK не загрузился / заблокирован / нет сети — игра продолжает работать без рекламы и платформенных функций
+    console.warn('[NeonSpark] Platform "' + kind + '" init failed, falling back to web mode:', e && e.message);
+    safe(() => adapter.destroy());
+    adapter = new WebAdapter();
+    adapter.setHandlers(handlers);
+  }
+  platform = adapter;
+
+  lang = pickLang(safe(() => platform.getLanguage(), 'ru'));
+  document.documentElement.lang = lang;
+  dbg('language:', lang, '| personalized:', safe(() => platform.isPersonalized(), false));
+
+  // Рекорд: платформа (если есть) → иначе localStorage
+  try { best = await withTimeout(platform.loadHighScore(), 4000, 'loadHighScore'); } catch (e) { dbg('loadHighScore failed', e); }
+  best = sanitizeScore(best) || 0;
+
+  booting = false;
+  // Сообщаем платформе «готово» после первого отрисованного кадра с интерактивным экраном
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    safe(() => platform.ready());
+    safe(() => platform.loadingFinished());
+  }));
+})();
+
+})();
+</script>
+</body>
+</html>
