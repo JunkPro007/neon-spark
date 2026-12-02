@@ -78,13 +78,8 @@ const PLATFORM_CONFIG = {
   },
 
   vk: {
-    // Официальный способ без сборщика (по документации VK Bridge). unpkg может быть недоступен в некоторых регионах —
-    // для продакшена VK рекомендует подключать через npm/сборку или положить browser.min.js рядом и указать локальный путь,
-    // например './vk-bridge.min.js'.
-    sdkSrc: 'https://unpkg.com/@vkontakte/vk-bridge/dist/browser.min.js'
-    // TODO: таблица результатов (VKWebAppShowLeaderBoardBox) — нужна настройка в кабинете VK; здесь не реализована.
-  },
-
+  sdkSrc: './vk-bridge.min.js'
+},
   telegram: {
     sdkSrc: 'https://telegram.org/js/telegram-web-app.js',
     headerColor: '#04061a',      // цвет шапки Telegram (Bot API 6.9+)
